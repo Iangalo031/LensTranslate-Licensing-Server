@@ -1,0 +1,32 @@
+LENSTRANSLATE CLOUD LICENSING QUICK START
+
+1) Neon
+   - Create/open your Neon database.
+   - Run: sql/001_init.sql
+
+2) Local setup
+   - Copy .env.example -> .env.local
+   - npm install
+   - npm run generate-secrets
+   - npm run hash-admin-password -- "YOUR STRONG PASSWORD"
+   - Put the generated values + Neon DATABASE_URL + LINGVANEX_API_KEY in .env.local
+   - npm run dev
+   - Open http://localhost:3000/admin
+
+3) Netlify
+   - Deploy this folder/repository.
+   - Add the same environment variables in Netlify.
+   - Verify https://YOUR-SITE/health and /admin
+
+4) Lemon Squeezy
+   - Webhook URL: https://YOUR-SITE/api/webhooks/lemonsqueezy
+   - Set LEMONSQUEEZY_WEBHOOK_SECRET and the four variant IDs.
+
+5) Desktop
+   - Copy desktop_patch directly inside LensTranslate-Windows2.
+   - Run:
+     .\desktop_patch\APPLY_PRODUCTION_GATEWAY.ps1 -Url "https://YOUR-SITE"
+   - Rebuild the Windows app.
+
+Admin supports: 1 month free, lifetime free, custom expiry, plan/quota/device overrides,
+suspend/reactivate, reset usage, revoke devices, rotate license key, resend key email, and audit trail.
