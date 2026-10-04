@@ -22,6 +22,45 @@ function minuteBucket(date = new Date()): string {
   return bucket.toISOString();
 }
 
+function quotaErrorResponse(args: {
+  plan: string;
+  licenseLast4: string;
+  charactersUsed: number;
+  characterLimit: number;
+  requestCharacters: number;
+  phase: "preflight" | "postflight";
+}) {
+  const { plan, licenseLast4, charactersUsed, characterLimit, requestCharacters, phase } = args;
+  const attempted = charactersUsed + requestCharacters;
+  const error = `LensTranslate quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
+  const response = NextResponse.json(
+    {
+      error,
+      code: "MONTHLY_QUOTA_EXCEEDED",
+      quota: {
+        charactersUsed,
+        characterLimit,
+        requestCharacters,
+        attemptedCharacters: attempted,
+        phase,
+      },
+      license: {
+        active: true,
+        status: "active",
+        plan,
+        characterLimit,
+        charactersUsed,
+        licenseLast4,
+      },
+    },
+    { status: 403 },
+  );
+  response.headers.set("X-LensTranslate-Quota-Used", String(charactersUsed));
+  response.headers.set("X-LensTranslate-Quota-Limit", String(characterLimit));
+  response.headers.set("X-LensTranslate-License-Last4", licenseLast4);
+  return response;
+}
+
 export async function POST(request: NextRequest) {
   const totalStarted = performance.now();
   const token = verifyDeviceToken(bearerToken(request));
@@ -105,7 +144,14 @@ export async function POST(request: NextRequest) {
   const currentUsage = Number(context.characters_used ?? 0);
   const devicesActive = Number(context.devices_active ?? 0);
   if (entitlement.characterLimit > 0 && currentUsage + chars > entitlement.characterLimit) {
-    return jsonError("Your monthly LensTranslate character allowance has been reached.", 403);
+    return quotaErrorResponse({
+      plan: entitlement.plan,
+      licenseLast4: String(context.license_key_last4 ?? "????"),
+      charactersUsed: currentUsage,
+      characterLimit: entitlement.characterLimit,
+      requestCharacters: chars,
+      phase: "preflight",
+    });
   }
 
   const providerStarted = performance.now();
@@ -155,7 +201,24 @@ export async function POST(request: NextRequest) {
 
   const charactersUsedRaw = postRows[0]?.characters_used;
   if (charactersUsedRaw === null || charactersUsedRaw === undefined) {
-    return jsonError("Your monthly LensTranslate character allowance has been reached.", 403);
+    // A concurrent request may have consumed the remaining quota between the
+    // preflight and this atomic update. Re-read once so the error reports the
+    // actual durable server-side value instead of a stale badge value.
+    const latestUsageRows = await sql`
+      SELECT COALESCE(characters_used, 0)::bigint AS characters_used
+      FROM usage_months
+      WHERE license_id = ${context.id}::uuid AND period_month = ${periodMonth}
+      LIMIT 1
+    `;
+    const latestUsage = Number(latestUsageRows[0]?.characters_used ?? currentUsage);
+    return quotaErrorResponse({
+      plan: entitlement.plan,
+      licenseLast4: String(context.license_key_last4 ?? "????"),
+      charactersUsed: latestUsage,
+      characterLimit: entitlement.characterLimit,
+      requestCharacters: chars,
+      phase: "postflight",
+    });
   }
   const charactersUsed = Number(charactersUsedRaw);
 
@@ -175,7 +238,7 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      version: "v30-2db",
+      version: "v30.1-quota-sync",
       preMs: Math.round(preMs),
       providerMs: Math.round(providerMs),
       postMs: Math.round(postMs),
@@ -187,6 +250,6 @@ export async function POST(request: NextRequest) {
     "Server-Timing",
     `pre;dur=${preMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, post;dur=${postMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
-  response.headers.set("X-LensTranslate-Gateway", "v30-2db");
+  response.headers.set("X-LensTranslate-Gateway", "v30.1-quota-sync");
   return response;
 }
