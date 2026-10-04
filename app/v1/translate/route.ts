@@ -31,7 +31,7 @@ function quotaErrorResponse(args: {
 }) {
   const { plan, licenseLast4, charactersUsed, characterLimit, requestCharacters } = args;
   const attempted = charactersUsed + requestCharacters;
-  const error = `Gateway v31 reserve quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
+  const error = `Gateway v32 reserve quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
   const response = NextResponse.json(
     {
       error,
@@ -57,7 +57,8 @@ function quotaErrorResponse(args: {
   response.headers.set("X-LensTranslate-Quota-Used", String(charactersUsed));
   response.headers.set("X-LensTranslate-Quota-Limit", String(characterLimit));
   response.headers.set("X-LensTranslate-License-Last4", licenseLast4);
-  response.headers.set("X-LensTranslate-Gateway", "v31-critical-path");
+  response.headers.set("X-LensTranslate-Gateway", "v32-network-fastpath");
+  response.headers.set("Cache-Control", "no-store");
   return response;
 }
 
@@ -69,7 +70,7 @@ async function refundReservedUsage(licenseId: string, periodMonth: string, chars
       WHERE license_id = ${licenseId}::uuid AND period_month = ${periodMonth}
     `;
   } catch (error) {
-    console.error("Gateway v31 failed to refund reserved usage", error);
+    console.error("Gateway v32 failed to refund reserved usage", error);
   }
 }
 
@@ -83,6 +84,22 @@ export async function POST(request: NextRequest) {
     body = await readJson(request);
   } catch {
     return jsonError("Invalid request body.", 400);
+  }
+
+  // V32 zero-work warm-up: same deployed route/function and HTTPS connection,
+  // but no Neon query, no Lingvanex call and no quota usage. A signed device
+  // token is still required, so this is not a public keep-warm endpoint.
+  if (body.warmup === true) {
+    const totalMs = performance.now() - totalStarted;
+    const response = NextResponse.json({
+      ok: true,
+      warm: true,
+      timing: { version: "v32-network-fastpath", totalMs: Math.round(totalMs) },
+    });
+    response.headers.set("Server-Timing", `warm;dur=${totalMs.toFixed(1)}`);
+    response.headers.set("X-LensTranslate-Gateway", "v32-network-fastpath");
+    response.headers.set("Cache-Control", "no-store");
+    return response;
   }
 
   const provider = String(body.provider ?? "lingvanex").toLowerCase();
@@ -122,9 +139,18 @@ export async function POST(request: NextRequest) {
     ctx AS MATERIALIZED (
       SELECT
         r.request_count,
-        l.*,
-        c.email,
-        c.display_name,
+        l.id,
+        l.customer_id,
+        l.plan_code,
+        l.billing_status,
+        l.billing_access_until,
+        l.blocked,
+        l.lifetime_access,
+        l.manual_access_until,
+        l.manual_access_reason,
+        l.device_limit_override,
+        l.character_limit_override,
+        l.license_key_last4,
         COALESCE(u.characters_used, 0)::bigint AS characters_used_before,
         COALESCE(
           l.character_limit_override,
@@ -157,7 +183,6 @@ export async function POST(request: NextRequest) {
        AND d.device_hash = ${deviceHash}
        AND d.revoked_at IS NULL
       JOIN licenses l ON l.id = d.license_id
-      JOIN customers c ON c.id = l.customer_id
       LEFT JOIN usage_months u
         ON u.license_id = l.id AND u.period_month = ${periodMonth}
       LIMIT 1
@@ -255,7 +280,7 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      version: "v31-critical-path",
+      version: "v32-network-fastpath",
       preMs: Math.round(reserveMs),
       reserveMs: Math.round(reserveMs),
       providerMs: Math.round(providerMs),
@@ -268,6 +293,7 @@ export async function POST(request: NextRequest) {
     "Server-Timing",
     `reserve;dur=${reserveMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
-  response.headers.set("X-LensTranslate-Gateway", "v31-critical-path");
+  response.headers.set("X-LensTranslate-Gateway", "v32-network-fastpath");
+  response.headers.set("Cache-Control", "no-store");
   return response;
 }
