@@ -32,7 +32,7 @@ function quotaErrorResponse(args: {
 }) {
   const { plan, licenseLast4, charactersUsed, characterLimit, requestCharacters, phase } = args;
   const attempted = charactersUsed + requestCharacters;
-  const error = `LensTranslate quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
+  const error = `Gateway v30.3 ${phase} quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
   const response = NextResponse.json(
     {
       error,
@@ -168,46 +168,57 @@ export async function POST(request: NextRequest) {
     return jsonError("Translation service returned an incomplete response. Please try again.", 502);
   }
 
-  // V30.2 reliable postflight: use a direct atomic UPSERT and RETURNING.
-  // This avoids the false-quota condition caused by the previous nested
-  // data-changing CTE occasionally producing no scalar row for the caller.
+  // V30.3 reliable postflight accounting:
+  // Preflight already proved this request fits the current quota snapshot.
+  // Always perform the atomic UPSERT so a database/driver quirk can never be
+  // misreported as "quota exceeded". PostgreSQL serializes concurrent updates
+  // on this usage row; if concurrency pushes the returned total over the limit,
+  // roll back THIS request immediately and report a genuine quota conflict.
   const postStarted = performance.now();
   const postRows = await sql`
     INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
-    SELECT ${context.id}::uuid, ${periodMonth}, ${chars}, now()
-    WHERE ${entitlement.characterLimit} <= 0 OR ${chars} <= ${entitlement.characterLimit}
+    VALUES (${context.id}::uuid, ${periodMonth}, ${chars}, now())
     ON CONFLICT (license_id, period_month)
     DO UPDATE SET
       characters_used = usage_months.characters_used + EXCLUDED.characters_used,
       updated_at = now()
-    WHERE ${entitlement.characterLimit} <= 0
-       OR usage_months.characters_used + EXCLUDED.characters_used <= ${entitlement.characterLimit}
     RETURNING characters_used
   `;
-  const postMs = performance.now() - postStarted;
 
   const charactersUsedRaw = postRows[0]?.characters_used;
   if (charactersUsedRaw === null || charactersUsedRaw === undefined) {
-    // A concurrent request may have consumed the remaining quota between the
-    // preflight and this atomic update. Re-read once so the error reports the
-    // actual durable server-side value instead of a stale badge value.
-    const latestUsageRows = await sql`
-      SELECT COALESCE(characters_used, 0)::bigint AS characters_used
-      FROM usage_months
+    console.error("LensTranslate v30.3 usage accounting returned no row", {
+      licenseId: context.id,
+      periodMonth,
+      chars,
+    });
+    return jsonError("Gateway v30.3 usage accounting error. Translation was not charged; please retry.", 503);
+  }
+
+  let charactersUsed = Number(charactersUsedRaw);
+
+  if (entitlement.characterLimit > 0 && charactersUsed > entitlement.characterLimit) {
+    // A concurrent request consumed the remaining allowance after our preflight.
+    // Roll this request back atomically instead of leaving usage over quota.
+    const rollbackRows = await sql`
+      UPDATE usage_months
+      SET characters_used = GREATEST(characters_used - ${chars}, 0), updated_at = now()
       WHERE license_id = ${context.id}::uuid AND period_month = ${periodMonth}
-      LIMIT 1
+      RETURNING characters_used
     `;
-    const latestUsage = Number(latestUsageRows[0]?.characters_used ?? currentUsage);
+    const rolledBackUsage = Number(rollbackRows[0]?.characters_used ?? Math.max(0, charactersUsed - chars));
+    const postMs = performance.now() - postStarted;
+    void postMs;
     return quotaErrorResponse({
       plan: entitlement.plan,
       licenseLast4: String(context.license_key_last4 ?? "????"),
-      charactersUsed: latestUsage,
+      charactersUsed: rolledBackUsage,
       characterLimit: entitlement.characterLimit,
       requestCharacters: chars,
       phase: "postflight",
     });
   }
-  const charactersUsed = Number(charactersUsedRaw);
+  const postMs = performance.now() - postStarted;
 
   const checkedAt = new Date().toISOString();
   const totalMs = performance.now() - totalStarted;
@@ -225,7 +236,7 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      version: "v30.2-quota-accounting",
+      version: "v30.3-quota-accounting",
       preMs: Math.round(preMs),
       providerMs: Math.round(providerMs),
       postMs: Math.round(postMs),
@@ -237,6 +248,6 @@ export async function POST(request: NextRequest) {
     "Server-Timing",
     `pre;dur=${preMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, post;dur=${postMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
-  response.headers.set("X-LensTranslate-Gateway", "v30.2-quota-accounting");
+  response.headers.set("X-LensTranslate-Gateway", "v30.3-quota-accounting");
   return response;
 }
