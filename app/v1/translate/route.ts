@@ -2,18 +2,24 @@ import { NextRequest, NextResponse } from "next/server";
 import { sql } from "../../../lib/db";
 import { hashDeviceId } from "../../../lib/crypto";
 import { bearerToken, jsonError, readJson } from "../../../lib/http";
-import { addUsage, effectiveEntitlement, LicenseRow } from "../../../lib/license";
+import { effectiveEntitlement, LicenseRow } from "../../../lib/license";
 import { translateWithLingvanex } from "../../../lib/lingvanex";
-import { enforceDeviceRateLimit } from "../../../lib/rate-limit";
 import { verifyDeviceToken } from "../../../lib/tokens";
 
 export const runtime = "nodejs";
 
 const MAX_TEXTS = 100;
 const MAX_CHARS = 100_000;
+const MAX_REQUESTS_PER_MINUTE = 90;
 
 function currentPeriodMonth(date = new Date()): string {
   return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function minuteBucket(date = new Date()): string {
+  const bucket = new Date(date);
+  bucket.setUTCSeconds(0, 0);
+  return bucket.toISOString();
 }
 
 export async function POST(request: NextRequest) {
@@ -44,18 +50,22 @@ export async function POST(request: NextRequest) {
   const chars = texts.reduce((sum, value) => sum + value.length, 0);
   if (chars <= 0 || chars > MAX_CHARS) return jsonError("Translation request is too large.", 413);
 
-  // Keep the original, proven rate-limit helper.
-  const rateStarted = performance.now();
-  const rateAllowed = await enforceDeviceRateLimit(deviceHash);
-  const rateMs = performance.now() - rateStarted;
-  if (!rateAllowed) return jsonError("Too many translation requests. Please slow down briefly.", 429);
-
-  // Reliable fast path: device validation + license + current usage + active
-  // device count are fetched in one query using the existing schema.
   const periodMonth = currentPeriodMonth();
-  const contextStarted = performance.now();
+
+  // V30 ultra-fast preflight: the durable rate limiter, device validation,
+  // license entitlement context, current usage and active-device count are all
+  // resolved in ONE Neon round-trip. No stale entitlement cache is used.
+  const preStarted = performance.now();
   const rows = await sql`
+    WITH rate AS (
+      INSERT INTO request_rate_limits (device_hash, bucket_minute, request_count, updated_at)
+      VALUES (${deviceHash}, ${minuteBucket()}::timestamptz, 1, now())
+      ON CONFLICT (device_hash, bucket_minute)
+      DO UPDATE SET request_count = request_rate_limits.request_count + 1, updated_at = now()
+      RETURNING request_count
+    )
     SELECT
+      r.request_count,
       l.*,
       c.email,
       c.display_name,
@@ -65,23 +75,29 @@ export async function POST(request: NextRequest) {
         FROM devices d2
         WHERE d2.license_id = l.id AND d2.revoked_at IS NULL
       ) AS devices_active
-    FROM devices d
+    FROM rate r
+    JOIN devices d
+      ON d.license_id = ${token.licenseId}::uuid
+     AND d.device_hash = ${deviceHash}
+     AND d.revoked_at IS NULL
     JOIN licenses l ON l.id = d.license_id
     JOIN customers c ON c.id = l.customer_id
     LEFT JOIN usage_months u
       ON u.license_id = l.id AND u.period_month = ${periodMonth}
-    WHERE d.license_id = ${token.licenseId}::uuid
-      AND d.device_hash = ${deviceHash}
-      AND d.revoked_at IS NULL
     LIMIT 1
   `;
-  const contextMs = performance.now() - contextStarted;
+  const preMs = performance.now() - preStarted;
 
   if (!rows.length) return jsonError("This device is no longer active for this license.", 403);
   const context = rows[0] as unknown as LicenseRow & {
+    request_count: number | string;
     characters_used: number | string;
     devices_active: number | string;
   };
+
+  if (Number(context.request_count ?? 1) > MAX_REQUESTS_PER_MINUTE) {
+    return jsonError("Too many translation requests. Please slow down briefly.", 429);
+  }
 
   const entitlement = effectiveEntitlement(context);
   if (!entitlement.active) return jsonError(entitlement.message, 403);
@@ -106,20 +122,42 @@ export async function POST(request: NextRequest) {
     return jsonError("Translation service returned an incomplete response. Please try again.", 502);
   }
 
-  // Preserve original proven addUsage helper. Heartbeat runs in parallel so it
-  // does not add another sequential network wait.
+  // V30 ultra-fast postflight: usage accounting + occasional device heartbeat
+  // happen in ONE Neon round-trip. The quota guard is repeated atomically so
+  // multiple serverless instances cannot silently overrun a paid plan limit.
   const postStarted = performance.now();
-  const [charactersUsed] = await Promise.all([
-    addUsage(context.id, chars),
-    sql`
+  const postRows = await sql`
+    WITH usage AS (
+      INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
+      SELECT ${context.id}::uuid, ${periodMonth}, ${chars}, now()
+      WHERE ${entitlement.characterLimit} <= 0 OR ${chars} <= ${entitlement.characterLimit}
+      ON CONFLICT (license_id, period_month)
+      DO UPDATE SET
+        characters_used = usage_months.characters_used + EXCLUDED.characters_used,
+        updated_at = now()
+      WHERE ${entitlement.characterLimit} <= 0
+         OR usage_months.characters_used + EXCLUDED.characters_used <= ${entitlement.characterLimit}
+      RETURNING characters_used
+    ),
+    heartbeat AS (
       UPDATE devices
       SET last_seen_at = now()
       WHERE license_id = ${context.id}::uuid
         AND device_hash = ${deviceHash}
         AND last_seen_at < now() - interval '5 minutes'
-    `,
-  ]);
+      RETURNING 1
+    )
+    SELECT
+      (SELECT characters_used FROM usage LIMIT 1)::bigint AS characters_used,
+      EXISTS(SELECT 1 FROM heartbeat) AS heartbeat_updated
+  `;
   const postMs = performance.now() - postStarted;
+
+  const charactersUsedRaw = postRows[0]?.characters_used;
+  if (charactersUsedRaw === null || charactersUsedRaw === undefined) {
+    return jsonError("Your monthly LensTranslate character allowance has been reached.", 403);
+  }
+  const charactersUsed = Number(charactersUsedRaw);
 
   const checkedAt = new Date().toISOString();
   const totalMs = performance.now() - totalStarted;
@@ -137,16 +175,18 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      rateMs: Math.round(rateMs),
-      contextMs: Math.round(contextMs),
+      version: "v30-2db",
+      preMs: Math.round(preMs),
       providerMs: Math.round(providerMs),
       postMs: Math.round(postMs),
+      dbMs: Math.round(preMs + postMs),
       totalMs: Math.round(totalMs),
     },
   });
   response.headers.set(
     "Server-Timing",
-    `rate;dur=${rateMs.toFixed(1)}, context;dur=${contextMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, post;dur=${postMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+    `pre;dur=${preMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, post;dur=${postMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
+  response.headers.set("X-LensTranslate-Gateway", "v30-2db");
   return response;
 }
