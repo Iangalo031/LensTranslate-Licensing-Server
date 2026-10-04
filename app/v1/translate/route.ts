@@ -2,17 +2,22 @@ import { NextRequest, NextResponse } from "next/server";
 import { sql } from "../../../lib/db";
 import { hashDeviceId } from "../../../lib/crypto";
 import { bearerToken, jsonError, readJson } from "../../../lib/http";
-import { addUsage, effectiveEntitlement, getCurrentUsage, getLicenseById, licenseStatusPayload } from "../../../lib/license";
+import { effectiveEntitlement, LicenseRow } from "../../../lib/license";
 import { translateWithLingvanex } from "../../../lib/lingvanex";
-import { enforceDeviceRateLimit } from "../../../lib/rate-limit";
 import { verifyDeviceToken } from "../../../lib/tokens";
 
 export const runtime = "nodejs";
 
 const MAX_TEXTS = 100;
 const MAX_CHARS = 100_000;
+const MAX_REQUESTS_PER_MINUTE = 90;
+
+function currentPeriodMonth(date = new Date()): string {
+  return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+}
 
 export async function POST(request: NextRequest) {
+  const totalStarted = performance.now();
   const token = verifyDeviceToken(bearerToken(request));
   if (!token) return jsonError("This device session is no longer valid. Activate LensTranslate again.", 401);
 
@@ -39,26 +44,66 @@ export async function POST(request: NextRequest) {
   const chars = texts.reduce((sum, value) => sum + value.length, 0);
   if (chars <= 0 || chars > MAX_CHARS) return jsonError("Translation request is too large.", 413);
 
-  const rateAllowed = await enforceDeviceRateLimit(deviceHash);
-  if (!rateAllowed) return jsonError("Too many translation requests. Please slow down briefly.", 429);
+  const periodMonth = currentPeriodMonth();
+  const bucket = new Date();
+  bucket.setUTCSeconds(0, 0);
 
-  const deviceRows = await sql`
-    SELECT id FROM devices
-    WHERE license_id = ${token.licenseId}::uuid AND device_hash = ${deviceHash} AND revoked_at IS NULL
+  // FAST PATH: rate limit + device validation + license + current usage +
+  // active-device count are fetched in ONE Neon round-trip.
+  const preStarted = performance.now();
+  const contextRows = await sql`
+    WITH rate AS (
+      INSERT INTO request_rate_limits (device_hash, bucket_minute, request_count, updated_at)
+      VALUES (${deviceHash}, ${bucket.toISOString()}::timestamptz, 1, now())
+      ON CONFLICT (device_hash, bucket_minute)
+      DO UPDATE SET request_count = request_rate_limits.request_count + 1, updated_at = now()
+      RETURNING request_count
+    )
+    SELECT
+      l.*,
+      c.email,
+      c.display_name,
+      COALESCE(u.characters_used, 0)::bigint AS characters_used,
+      (
+        SELECT count(*)::int
+        FROM devices active_device
+        WHERE active_device.license_id = l.id AND active_device.revoked_at IS NULL
+      ) AS devices_active,
+      rate.request_count
+    FROM devices d
+    JOIN licenses l ON l.id = d.license_id
+    JOIN customers c ON c.id = l.customer_id
+    LEFT JOIN usage_months u
+      ON u.license_id = l.id AND u.period_month = ${periodMonth}
+    CROSS JOIN rate
+    WHERE d.license_id = ${token.licenseId}::uuid
+      AND d.device_hash = ${deviceHash}
+      AND d.revoked_at IS NULL
     LIMIT 1
   `;
-  if (!deviceRows.length) return jsonError("This device is no longer active for this license.", 403);
+  const preDbMs = performance.now() - preStarted;
 
-  const license = await getLicenseById(token.licenseId);
-  if (!license) return jsonError("License not found.", 401);
-  const entitlement = effectiveEntitlement(license);
+  if (!contextRows.length) return jsonError("This device is no longer active for this license.", 403);
+  const context = contextRows[0] as unknown as LicenseRow & {
+    characters_used: number | string;
+    devices_active: number | string;
+    request_count: number | string;
+  };
+
+  if (Number(context.request_count ?? 1) > MAX_REQUESTS_PER_MINUTE) {
+    return jsonError("Too many translation requests. Please slow down briefly.", 429);
+  }
+
+  const entitlement = effectiveEntitlement(context);
   if (!entitlement.active) return jsonError(entitlement.message, 403);
 
-  const currentUsage = await getCurrentUsage(license.id);
+  const currentUsage = Number(context.characters_used ?? 0);
+  const devicesActive = Number(context.devices_active ?? 0);
   if (entitlement.characterLimit > 0 && currentUsage + chars > entitlement.characterLimit) {
     return jsonError("Your monthly LensTranslate character allowance has been reached.", 403);
   }
 
+  const providerStarted = performance.now();
   let translations: string[];
   try {
     translations = await translateWithLingvanex({ texts, sourceLanguage, targetLanguage });
@@ -66,16 +111,64 @@ export async function POST(request: NextRequest) {
     console.error("Lingvanex provider failure", error instanceof Error ? error.message : "unknown");
     return jsonError("Translation service is temporarily unavailable. Please try again.", 502);
   }
+  const providerMs = performance.now() - providerStarted;
 
   if (translations.length !== texts.length) {
     return jsonError("Translation service returned an incomplete response. Please try again.", 502);
   }
 
-  await addUsage(license.id, chars);
-  await sql`
-    UPDATE devices SET last_seen_at = now()
-    WHERE license_id = ${license.id}::uuid AND device_hash = ${deviceHash}
+  // FAST PATH: usage increment and device heartbeat share ONE Neon round-trip.
+  // The heartbeat only writes when older than five minutes, avoiding a write
+  // on every live-translation request.
+  const postStarted = performance.now();
+  const usageRows = await sql`
+    WITH usage AS (
+      INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
+      VALUES (${context.id}::uuid, ${periodMonth}, ${chars}, now())
+      ON CONFLICT (license_id, period_month)
+      DO UPDATE SET
+        characters_used = usage_months.characters_used + EXCLUDED.characters_used,
+        updated_at = now()
+      RETURNING characters_used
+    ),
+    heartbeat AS (
+      UPDATE devices
+      SET last_seen_at = now()
+      WHERE license_id = ${context.id}::uuid
+        AND device_hash = ${deviceHash}
+        AND last_seen_at < now() - interval '5 minutes'
+      RETURNING id
+    )
+    SELECT characters_used FROM usage
   `;
+  const postDbMs = performance.now() - postStarted;
+  const charactersUsed = Number(usageRows[0]?.characters_used ?? currentUsage + chars);
+  const checkedAt = new Date().toISOString();
+  const totalMs = performance.now() - totalStarted;
 
-  return NextResponse.json({ translations, license: await licenseStatusPayload(license) });
+  const response = NextResponse.json({
+    translations,
+    license: {
+      active: true,
+      status: "active",
+      plan: entitlement.plan,
+      characterLimit: entitlement.characterLimit,
+      charactersUsed,
+      deviceLimit: entitlement.deviceLimit,
+      devicesActive,
+      checkedAt,
+      message: entitlement.message,
+    },
+    timing: {
+      preDbMs: Math.round(preDbMs),
+      providerMs: Math.round(providerMs),
+      postDbMs: Math.round(postDbMs),
+      totalMs: Math.round(totalMs),
+    },
+  });
+  response.headers.set(
+    "Server-Timing",
+    `db-pre;dur=${preDbMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, db-post;dur=${postDbMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+  );
+  return response;
 }
