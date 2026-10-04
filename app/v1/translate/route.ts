@@ -168,34 +168,21 @@ export async function POST(request: NextRequest) {
     return jsonError("Translation service returned an incomplete response. Please try again.", 502);
   }
 
-  // V30 ultra-fast postflight: usage accounting + occasional device heartbeat
-  // happen in ONE Neon round-trip. The quota guard is repeated atomically so
-  // multiple serverless instances cannot silently overrun a paid plan limit.
+  // V30.2 reliable postflight: use a direct atomic UPSERT and RETURNING.
+  // This avoids the false-quota condition caused by the previous nested
+  // data-changing CTE occasionally producing no scalar row for the caller.
   const postStarted = performance.now();
   const postRows = await sql`
-    WITH usage AS (
-      INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
-      SELECT ${context.id}::uuid, ${periodMonth}, ${chars}, now()
-      WHERE ${entitlement.characterLimit} <= 0 OR ${chars} <= ${entitlement.characterLimit}
-      ON CONFLICT (license_id, period_month)
-      DO UPDATE SET
-        characters_used = usage_months.characters_used + EXCLUDED.characters_used,
-        updated_at = now()
-      WHERE ${entitlement.characterLimit} <= 0
-         OR usage_months.characters_used + EXCLUDED.characters_used <= ${entitlement.characterLimit}
-      RETURNING characters_used
-    ),
-    heartbeat AS (
-      UPDATE devices
-      SET last_seen_at = now()
-      WHERE license_id = ${context.id}::uuid
-        AND device_hash = ${deviceHash}
-        AND last_seen_at < now() - interval '5 minutes'
-      RETURNING 1
-    )
-    SELECT
-      (SELECT characters_used FROM usage LIMIT 1)::bigint AS characters_used,
-      EXISTS(SELECT 1 FROM heartbeat) AS heartbeat_updated
+    INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
+    SELECT ${context.id}::uuid, ${periodMonth}, ${chars}, now()
+    WHERE ${entitlement.characterLimit} <= 0 OR ${chars} <= ${entitlement.characterLimit}
+    ON CONFLICT (license_id, period_month)
+    DO UPDATE SET
+      characters_used = usage_months.characters_used + EXCLUDED.characters_used,
+      updated_at = now()
+    WHERE ${entitlement.characterLimit} <= 0
+       OR usage_months.characters_used + EXCLUDED.characters_used <= ${entitlement.characterLimit}
+    RETURNING characters_used
   `;
   const postMs = performance.now() - postStarted;
 
@@ -238,7 +225,7 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      version: "v30.1-quota-sync",
+      version: "v30.2-quota-accounting",
       preMs: Math.round(preMs),
       providerMs: Math.round(providerMs),
       postMs: Math.round(postMs),
@@ -250,6 +237,6 @@ export async function POST(request: NextRequest) {
     "Server-Timing",
     `pre;dur=${preMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, post;dur=${postMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
-  response.headers.set("X-LensTranslate-Gateway", "v30.1-quota-sync");
+  response.headers.set("X-LensTranslate-Gateway", "v30.2-quota-accounting");
   return response;
 }
