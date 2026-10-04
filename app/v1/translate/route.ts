@@ -28,11 +28,10 @@ function quotaErrorResponse(args: {
   charactersUsed: number;
   characterLimit: number;
   requestCharacters: number;
-  phase: "preflight" | "postflight";
 }) {
-  const { plan, licenseLast4, charactersUsed, characterLimit, requestCharacters, phase } = args;
+  const { plan, licenseLast4, charactersUsed, characterLimit, requestCharacters } = args;
   const attempted = charactersUsed + requestCharacters;
-  const error = `Gateway v30.3 ${phase} quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
+  const error = `Gateway v31 reserve quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
   const response = NextResponse.json(
     {
       error,
@@ -42,7 +41,7 @@ function quotaErrorResponse(args: {
         characterLimit,
         requestCharacters,
         attemptedCharacters: attempted,
-        phase,
+        phase: "reserve",
       },
       license: {
         active: true,
@@ -58,7 +57,20 @@ function quotaErrorResponse(args: {
   response.headers.set("X-LensTranslate-Quota-Used", String(charactersUsed));
   response.headers.set("X-LensTranslate-Quota-Limit", String(characterLimit));
   response.headers.set("X-LensTranslate-License-Last4", licenseLast4);
+  response.headers.set("X-LensTranslate-Gateway", "v31-critical-path");
   return response;
+}
+
+async function refundReservedUsage(licenseId: string, periodMonth: string, chars: number) {
+  try {
+    await sql`
+      UPDATE usage_months
+      SET characters_used = GREATEST(characters_used - ${chars}, 0), updated_at = now()
+      WHERE license_id = ${licenseId}::uuid AND period_month = ${periodMonth}
+    `;
+  } catch (error) {
+    console.error("Gateway v31 failed to refund reserved usage", error);
+  }
 }
 
 export async function POST(request: NextRequest) {
@@ -90,11 +102,15 @@ export async function POST(request: NextRequest) {
   if (chars <= 0 || chars > MAX_CHARS) return jsonError("Translation request is too large.", 413);
 
   const periodMonth = currentPeriodMonth();
+  const reserveStarted = performance.now();
 
-  // V30 ultra-fast preflight: the durable rate limiter, device validation,
-  // license entitlement context, current usage and active-device count are all
-  // resolved in ONE Neon round-trip. No stale entitlement cache is used.
-  const preStarted = performance.now();
+  // V31 CRITICAL PATH:
+  // One Neon round-trip does all of the following atomically:
+  //   1) durable per-minute rate count
+  //   2) active device + license lookup
+  //   3) entitlement/quota context
+  //   4) character reservation with a concurrency-safe quota guard
+  // Successful requests need NO database round-trip after Lingvanex.
   const rows = await sql`
     WITH rate AS (
       INSERT INTO request_rate_limits (device_hash, bucket_minute, request_count, updated_at)
@@ -102,36 +118,83 @@ export async function POST(request: NextRequest) {
       ON CONFLICT (device_hash, bucket_minute)
       DO UPDATE SET request_count = request_rate_limits.request_count + 1, updated_at = now()
       RETURNING request_count
+    ),
+    ctx AS MATERIALIZED (
+      SELECT
+        r.request_count,
+        l.*,
+        c.email,
+        c.display_name,
+        COALESCE(u.characters_used, 0)::bigint AS characters_used_before,
+        COALESCE(
+          l.character_limit_override,
+          CASE l.plan_code
+            WHEN 'pro_monthly' THEN 250000
+            WHEN 'pro_annual' THEN 250000
+            WHEN 'power_monthly' THEN 1000000
+            WHEN 'power_annual' THEN 1000000
+            WHEN 'trial' THEN 25000
+            ELSE 0
+          END
+        )::bigint AS effective_character_limit,
+        (
+          SELECT count(*)::int
+          FROM devices d2
+          WHERE d2.license_id = l.id AND d2.revoked_at IS NULL
+        ) AS devices_active,
+        (
+          NOT l.blocked
+          AND (
+            l.lifetime_access
+            OR (l.manual_access_until IS NOT NULL AND l.manual_access_until > now())
+            OR (l.billing_access_until IS NOT NULL AND l.billing_access_until > now())
+            OR lower(COALESCE(l.billing_status, '')) IN ('active', 'on_trial', 'trialing', 'past_due_grace')
+          )
+        ) AS sql_entitlement_active
+      FROM rate r
+      JOIN devices d
+        ON d.license_id = ${token.licenseId}::uuid
+       AND d.device_hash = ${deviceHash}
+       AND d.revoked_at IS NULL
+      JOIN licenses l ON l.id = d.license_id
+      JOIN customers c ON c.id = l.customer_id
+      LEFT JOIN usage_months u
+        ON u.license_id = l.id AND u.period_month = ${periodMonth}
+      LIMIT 1
+    ),
+    reserve AS (
+      INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
+      SELECT id, ${periodMonth}, ${chars}, now()
+      FROM ctx
+      WHERE request_count <= ${MAX_REQUESTS_PER_MINUTE}
+        AND sql_entitlement_active
+        AND (effective_character_limit <= 0 OR ${chars} <= effective_character_limit)
+      ON CONFLICT (license_id, period_month)
+      DO UPDATE SET
+        characters_used = usage_months.characters_used + EXCLUDED.characters_used,
+        updated_at = now()
+      WHERE
+        (SELECT effective_character_limit FROM ctx LIMIT 1) <= 0
+        OR usage_months.characters_used + EXCLUDED.characters_used <= (SELECT effective_character_limit FROM ctx LIMIT 1)
+      RETURNING characters_used
     )
     SELECT
-      r.request_count,
-      l.*,
-      c.email,
-      c.display_name,
-      COALESCE(u.characters_used, 0)::bigint AS characters_used,
-      (
-        SELECT count(*)::int
-        FROM devices d2
-        WHERE d2.license_id = l.id AND d2.revoked_at IS NULL
-      ) AS devices_active
-    FROM rate r
-    JOIN devices d
-      ON d.license_id = ${token.licenseId}::uuid
-     AND d.device_hash = ${deviceHash}
-     AND d.revoked_at IS NULL
-    JOIN licenses l ON l.id = d.license_id
-    JOIN customers c ON c.id = l.customer_id
-    LEFT JOIN usage_months u
-      ON u.license_id = l.id AND u.period_month = ${periodMonth}
+      ctx.*,
+      (SELECT characters_used FROM reserve LIMIT 1)::bigint AS reserved_characters_used
+    FROM ctx
     LIMIT 1
   `;
-  const preMs = performance.now() - preStarted;
+  const reserveMs = performance.now() - reserveStarted;
 
   if (!rows.length) return jsonError("This device is no longer active for this license.", 403);
+
   const context = rows[0] as unknown as LicenseRow & {
     request_count: number | string;
-    characters_used: number | string;
+    characters_used_before: number | string;
+    effective_character_limit: number | string;
     devices_active: number | string;
+    sql_entitlement_active: boolean;
+    reserved_characters_used: number | string | null;
   };
 
   if (Number(context.request_count ?? 1) > MAX_REQUESTS_PER_MINUTE) {
@@ -139,87 +202,43 @@ export async function POST(request: NextRequest) {
   }
 
   const entitlement = effectiveEntitlement(context);
-  if (!entitlement.active) return jsonError(entitlement.message, 403);
+  if (!entitlement.active || !context.sql_entitlement_active) {
+    return jsonError(entitlement.message || "This subscription is not active.", 403);
+  }
 
-  const currentUsage = Number(context.characters_used ?? 0);
-  const devicesActive = Number(context.devices_active ?? 0);
-  if (entitlement.characterLimit > 0 && currentUsage + chars > entitlement.characterLimit) {
+  const currentUsage = Number(context.characters_used_before ?? 0);
+  const reservedRaw = context.reserved_characters_used;
+  if (reservedRaw === null || reservedRaw === undefined) {
     return quotaErrorResponse({
       plan: entitlement.plan,
       licenseLast4: String(context.license_key_last4 ?? "????"),
       charactersUsed: currentUsage,
       characterLimit: entitlement.characterLimit,
       requestCharacters: chars,
-      phase: "preflight",
     });
   }
+
+  const charactersUsed = Number(reservedRaw);
+  const devicesActive = Number(context.devices_active ?? 0);
 
   const providerStarted = performance.now();
   let translations: string[];
   try {
     translations = await translateWithLingvanex({ texts, sourceLanguage, targetLanguage });
   } catch (error) {
+    await refundReservedUsage(String(context.id), periodMonth, chars);
     console.error("Lingvanex provider failure", error instanceof Error ? error.message : "unknown");
     return jsonError("Translation service is temporarily unavailable. Please try again.", 502);
   }
   const providerMs = performance.now() - providerStarted;
 
   if (translations.length !== texts.length) {
+    await refundReservedUsage(String(context.id), periodMonth, chars);
     return jsonError("Translation service returned an incomplete response. Please try again.", 502);
   }
 
-  // V30.3 reliable postflight accounting:
-  // Preflight already proved this request fits the current quota snapshot.
-  // Always perform the atomic UPSERT so a database/driver quirk can never be
-  // misreported as "quota exceeded". PostgreSQL serializes concurrent updates
-  // on this usage row; if concurrency pushes the returned total over the limit,
-  // roll back THIS request immediately and report a genuine quota conflict.
-  const postStarted = performance.now();
-  const postRows = await sql`
-    INSERT INTO usage_months (license_id, period_month, characters_used, updated_at)
-    VALUES (${context.id}::uuid, ${periodMonth}, ${chars}, now())
-    ON CONFLICT (license_id, period_month)
-    DO UPDATE SET
-      characters_used = usage_months.characters_used + EXCLUDED.characters_used,
-      updated_at = now()
-    RETURNING characters_used
-  `;
-
-  const charactersUsedRaw = postRows[0]?.characters_used;
-  if (charactersUsedRaw === null || charactersUsedRaw === undefined) {
-    console.error("LensTranslate v30.3 usage accounting returned no row", {
-      licenseId: context.id,
-      periodMonth,
-      chars,
-    });
-    return jsonError("Gateway v30.3 usage accounting error. Translation was not charged; please retry.", 503);
-  }
-
-  let charactersUsed = Number(charactersUsedRaw);
-
-  if (entitlement.characterLimit > 0 && charactersUsed > entitlement.characterLimit) {
-    // A concurrent request consumed the remaining allowance after our preflight.
-    // Roll this request back atomically instead of leaving usage over quota.
-    const rollbackRows = await sql`
-      UPDATE usage_months
-      SET characters_used = GREATEST(characters_used - ${chars}, 0), updated_at = now()
-      WHERE license_id = ${context.id}::uuid AND period_month = ${periodMonth}
-      RETURNING characters_used
-    `;
-    const rolledBackUsage = Number(rollbackRows[0]?.characters_used ?? Math.max(0, charactersUsed - chars));
-    const postMs = performance.now() - postStarted;
-    void postMs;
-    return quotaErrorResponse({
-      plan: entitlement.plan,
-      licenseLast4: String(context.license_key_last4 ?? "????"),
-      charactersUsed: rolledBackUsage,
-      characterLimit: entitlement.characterLimit,
-      requestCharacters: chars,
-      phase: "postflight",
-    });
-  }
-  const postMs = performance.now() - postStarted;
-
+  // No post-success DB write: quota was already reserved atomically above.
+  // This removes the entire postflight Neon round-trip from user-visible latency.
   const checkedAt = new Date().toISOString();
   const totalMs = performance.now() - totalStarted;
   const response = NextResponse.json({
@@ -236,18 +255,19 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      version: "v30.3-quota-accounting",
-      preMs: Math.round(preMs),
+      version: "v31-critical-path",
+      preMs: Math.round(reserveMs),
+      reserveMs: Math.round(reserveMs),
       providerMs: Math.round(providerMs),
-      postMs: Math.round(postMs),
-      dbMs: Math.round(preMs + postMs),
+      postMs: 0,
+      dbMs: Math.round(reserveMs),
       totalMs: Math.round(totalMs),
     },
   });
   response.headers.set(
     "Server-Timing",
-    `pre;dur=${preMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, post;dur=${postMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+    `reserve;dur=${reserveMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
-  response.headers.set("X-LensTranslate-Gateway", "v30.3-quota-accounting");
+  response.headers.set("X-LensTranslate-Gateway", "v31-critical-path");
   return response;
 }
