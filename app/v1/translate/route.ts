@@ -31,7 +31,7 @@ function quotaErrorResponse(args: {
 }) {
   const { plan, licenseLast4, charactersUsed, characterLimit, requestCharacters } = args;
   const attempted = charactersUsed + requestCharacters;
-  const error = `Gateway v32 reserve quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
+  const error = `Gateway v33 reserve quota check: ${charactersUsed.toLocaleString()} / ${characterLimit.toLocaleString()} used; this request is ${requestCharacters.toLocaleString()} chars (would become ${attempted.toLocaleString()}). Plan ${plan}; license •••• ${licenseLast4}.`;
   const response = NextResponse.json(
     {
       error,
@@ -57,7 +57,7 @@ function quotaErrorResponse(args: {
   response.headers.set("X-LensTranslate-Quota-Used", String(charactersUsed));
   response.headers.set("X-LensTranslate-Quota-Limit", String(characterLimit));
   response.headers.set("X-LensTranslate-License-Last4", licenseLast4);
-  response.headers.set("X-LensTranslate-Gateway", "v32-network-fastpath");
+  response.headers.set("X-LensTranslate-Gateway", "v33-neon-warm");
   response.headers.set("Cache-Control", "no-store");
   return response;
 }
@@ -70,7 +70,7 @@ async function refundReservedUsage(licenseId: string, periodMonth: string, chars
       WHERE license_id = ${licenseId}::uuid AND period_month = ${periodMonth}
     `;
   } catch (error) {
-    console.error("Gateway v32 failed to refund reserved usage", error);
+    console.error("Gateway v33 failed to refund reserved usage", error);
   }
 }
 
@@ -86,18 +86,48 @@ export async function POST(request: NextRequest) {
     return jsonError("Invalid request body.", 400);
   }
 
-  // V32 zero-work warm-up: same deployed route/function and HTTPS connection,
-  // but no Neon query, no Lingvanex call and no quota usage. A signed device
-  // token is still required, so this is not a public keep-warm endpoint.
+  // V33 Neon warm-up: use the SAME authenticated translate route and touch the
+  // exact Neon tables/indexes used by real translations, but do not write
+  // rate limits, reserve quota, or call Lingvanex. This wakes a suspended Neon
+  // compute and warms the device/license/usage lookup before OCR produces the
+  // first real request.
   if (body.warmup === true) {
+    const warmDeviceId = String(body.deviceId ?? "").trim();
+    if (!warmDeviceId || hashDeviceId(warmDeviceId) !== token.deviceHash) {
+      return jsonError("This session belongs to a different device.", 403);
+    }
+
+    const warmDbStarted = performance.now();
+    const warmRows = await sql`
+      SELECT
+        l.id,
+        COALESCE(u.characters_used, 0)::bigint AS characters_used
+      FROM devices d
+      JOIN licenses l ON l.id = d.license_id
+      LEFT JOIN usage_months u
+        ON u.license_id = l.id AND u.period_month = ${currentPeriodMonth()}
+      WHERE d.license_id = ${token.licenseId}::uuid
+        AND d.device_hash = ${token.deviceHash}
+        AND d.revoked_at IS NULL
+      LIMIT 1
+    `;
+    const warmDbMs = performance.now() - warmDbStarted;
     const totalMs = performance.now() - totalStarted;
     const response = NextResponse.json({
       ok: true,
       warm: true,
-      timing: { version: "v32-network-fastpath", totalMs: Math.round(totalMs) },
+      deviceActive: warmRows.length > 0,
+      timing: {
+        version: "v33-neon-warm",
+        dbWarmMs: Math.round(warmDbMs),
+        totalMs: Math.round(totalMs),
+      },
     });
-    response.headers.set("Server-Timing", `warm;dur=${totalMs.toFixed(1)}`);
-    response.headers.set("X-LensTranslate-Gateway", "v32-network-fastpath");
+    response.headers.set(
+      "Server-Timing",
+      `dbwarm;dur=${warmDbMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
+    );
+    response.headers.set("X-LensTranslate-Gateway", "v33-neon-warm");
     response.headers.set("Cache-Control", "no-store");
     return response;
   }
@@ -121,7 +151,7 @@ export async function POST(request: NextRequest) {
   const periodMonth = currentPeriodMonth();
   const reserveStarted = performance.now();
 
-  // V31 CRITICAL PATH:
+  // V33 CRITICAL PATH (Neon pre-warmed on startup/resume):
   // One Neon round-trip does all of the following atomically:
   //   1) durable per-minute rate count
   //   2) active device + license lookup
@@ -140,14 +170,12 @@ export async function POST(request: NextRequest) {
       SELECT
         r.request_count,
         l.id,
-        l.customer_id,
         l.plan_code,
         l.billing_status,
         l.billing_access_until,
         l.blocked,
         l.lifetime_access,
         l.manual_access_until,
-        l.manual_access_reason,
         l.device_limit_override,
         l.character_limit_override,
         l.license_key_last4,
@@ -280,7 +308,7 @@ export async function POST(request: NextRequest) {
       message: entitlement.message,
     },
     timing: {
-      version: "v32-network-fastpath",
+      version: "v33-neon-warm",
       preMs: Math.round(reserveMs),
       reserveMs: Math.round(reserveMs),
       providerMs: Math.round(providerMs),
@@ -293,7 +321,7 @@ export async function POST(request: NextRequest) {
     "Server-Timing",
     `reserve;dur=${reserveMs.toFixed(1)}, provider;dur=${providerMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
   );
-  response.headers.set("X-LensTranslate-Gateway", "v32-network-fastpath");
+  response.headers.set("X-LensTranslate-Gateway", "v33-neon-warm");
   response.headers.set("Cache-Control", "no-store");
   return response;
 }
