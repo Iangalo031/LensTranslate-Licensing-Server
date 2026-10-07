@@ -42,17 +42,36 @@ export async function POST(request: NextRequest) {
   if (!entitlement.active) return jsonError(entitlement.message, 403);
 
   const deviceHash = hashDeviceId(deviceId);
-  const activation = await sql`
-    SELECT lt_activate_device(
-      ${license.id}::uuid,
-      ${deviceHash},
-      ${deviceName},
-      ${appName},
-      ${entitlement.deviceLimit}
-    ) AS activated
-  `;
-  if (!Boolean(activation[0]?.activated)) {
-    return jsonError(`This license is already active on ${entitlement.deviceLimit} devices. Revoke an old device first.`, 403);
+  if (license.plan_code === "trial") {
+    const activation = await sql`
+      SELECT lt_activate_trial_device(
+        ${license.id}::uuid,
+        ${deviceHash},
+        ${deviceName},
+        ${appName},
+        ${entitlement.deviceLimit}
+      ) AS result
+    `;
+    const result = String(activation[0]?.result ?? "");
+    if (result === "trial_already_used") {
+      return jsonError("This Windows device has already used a LensTranslate free trial. Upgrade to continue translating live.", 403);
+    }
+    if (result !== "activated") {
+      return jsonError(`This free trial is already active on ${entitlement.deviceLimit} device.`, 403);
+    }
+  } else {
+    const activation = await sql`
+      SELECT lt_activate_device(
+        ${license.id}::uuid,
+        ${deviceHash},
+        ${deviceName},
+        ${appName},
+        ${entitlement.deviceLimit}
+      ) AS activated
+    `;
+    if (!Boolean(activation[0]?.activated)) {
+      return jsonError(`This license is already active on ${entitlement.deviceLimit} devices. Revoke an old device first.`, 403);
+    }
   }
 
   const token = issueDeviceToken(license.id, deviceHash);

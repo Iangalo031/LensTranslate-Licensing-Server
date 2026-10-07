@@ -2,7 +2,10 @@ LENSTRANSLATE CLOUD LICENSING QUICK START
 
 1) Neon
    - Create/open your Neon database.
-   - Run: sql/001_init.sql
+   - Run these SQL files in order:
+     a) sql/001_init.sql
+     b) sql/20261008_trial_budget_guard.sql
+     c) sql/20261008_verified_trial_enrollment.sql
 
 2) Local setup
    - Copy .env.example -> .env.local
@@ -10,13 +13,16 @@ LENSTRANSLATE CLOUD LICENSING QUICK START
    - npm run generate-secrets
    - npm run hash-admin-password -- "YOUR STRONG PASSWORD"
    - Put the generated values + Neon DATABASE_URL + LINGVANEX_API_KEY in .env.local
+   - Also set PUBLIC_APP_URL=https://YOUR-SITE
+   - Set LENS_FREE_TRIAL_POOL_MONTHLY_CHARACTERS=4000000
+   - Recommended: set a separate TRIAL_TOKEN_PEPPER value
    - npm run dev
    - Open http://localhost:3000/admin
 
 3) Netlify
    - Deploy this folder/repository.
    - Add the same environment variables in Netlify.
-   - Verify https://YOUR-SITE/health and /admin
+   - Verify https://YOUR-SITE/health, /admin, and /trial
 
 4) Lemon Squeezy
    - Webhook URL: https://YOUR-SITE/api/webhooks/lemonsqueezy
@@ -27,6 +33,10 @@ LENSTRANSLATE CLOUD LICENSING QUICK START
    - Run:
      .\desktop_patch\APPLY_PRODUCTION_GATEWAY.ps1 -Url "https://YOUR-SITE"
    - Rebuild the Windows app.
+
+Launch policy: public users get 10,000 characters for 7 days after email verification.
+Only verified early-access users, reviewers, and referrals may receive 30,000 characters,
+created manually from Admin. The global free-trial pool is capped at 4,000,000 characters/month.
 
 Admin supports: 1 month free, lifetime free, custom expiry, plan/quota/device overrides,
 suspend/reactivate, reset usage, revoke devices, rotate license key, resend key email, and audit trail.

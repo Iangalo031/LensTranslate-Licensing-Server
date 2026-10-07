@@ -1,5 +1,6 @@
 import { sql } from "./db";
 import { DEFAULT_PLANS, PlanCode } from "./plans";
+import { effectiveTrialCharacterLimit, isTrialPlan } from "./trial";
 
 export type LicenseRow = {
   id: string;
@@ -13,6 +14,7 @@ export type LicenseRow = {
   lifetime_access: boolean;
   manual_access_until: string | null;
   manual_access_reason: string | null;
+  trial_expires_at: string | null;
   device_limit_override: number | null;
   character_limit_override: number | null;
   license_key_last4: string;
@@ -29,7 +31,7 @@ export type EffectiveEntitlement = {
   planCode: string;
   characterLimit: number;
   deviceLimit: number;
-  accessSource: "blocked" | "lifetime" | "manual" | "billing" | "inactive";
+  accessSource: "blocked" | "trial" | "lifetime" | "manual" | "billing" | "inactive";
   message: string;
 };
 
@@ -39,11 +41,23 @@ export function planDefaults(planCode: string): { name: string; characterLimit: 
 
 export function effectiveEntitlement(license: LicenseRow, now = new Date()): EffectiveEntitlement {
   const defaults = planDefaults(license.plan_code);
-  const characterLimit = Number(license.character_limit_override ?? defaults.characterLimit);
+  const characterLimit = isTrialPlan(license.plan_code)
+    ? effectiveTrialCharacterLimit(license.character_limit_override)
+    : Number(license.character_limit_override ?? defaults.characterLimit);
   const deviceLimit = Number(license.device_limit_override ?? defaults.deviceLimit);
 
   if (license.blocked) {
     return { active: false, plan: defaults.name, planCode: license.plan_code, characterLimit, deviceLimit, accessSource: "blocked", message: "This license is suspended." };
+  }
+  if (isTrialPlan(license.plan_code)) {
+    const expiry = license.trial_expires_at ? new Date(license.trial_expires_at) : null;
+    if (!expiry || Number.isNaN(expiry.getTime()) || expiry.getTime() <= now.getTime()) {
+      return { active: false, plan: defaults.name, planCode: license.plan_code, characterLimit, deviceLimit, accessSource: "trial", message: "Your 7-day free trial has ended. Upgrade to continue translating live." };
+    }
+    if (!["active", "on_trial", "trialing", "past_due_grace"].includes((license.billing_status || "").toLowerCase())) {
+      return { active: false, plan: defaults.name, planCode: license.plan_code, characterLimit, deviceLimit, accessSource: "inactive", message: "This free trial is not active." };
+    }
+    return { active: true, plan: defaults.name, planCode: license.plan_code, characterLimit, deviceLimit, accessSource: "trial", message: `Free trial ends ${expiry.toISOString()}` };
   }
   if (license.lifetime_access) {
     return { active: true, plan: defaults.name, planCode: license.plan_code, characterLimit, deviceLimit, accessSource: "lifetime", message: "Lifetime access" };
@@ -66,7 +80,13 @@ export function currentPeriodMonth(date = new Date()): string {
 
 export async function getCurrentUsage(licenseId: string): Promise<number> {
   const month = currentPeriodMonth();
-  const rows = await sql`SELECT characters_used FROM usage_months WHERE license_id = ${licenseId}::uuid AND period_month = ${month} LIMIT 1`;
+  const rows = await sql`
+    SELECT CASE
+      WHEN EXISTS (SELECT 1 FROM licenses WHERE id = ${licenseId}::uuid AND plan_code = 'trial')
+        THEN COALESCE((SELECT characters_used FROM trial_usage WHERE license_id = ${licenseId}::uuid), 0)
+      ELSE COALESCE((SELECT characters_used FROM usage_months WHERE license_id = ${licenseId}::uuid AND period_month = ${month}), 0)
+    END::bigint AS characters_used
+  `;
   return Number(rows[0]?.characters_used ?? 0);
 }
 

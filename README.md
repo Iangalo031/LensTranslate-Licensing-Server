@@ -3,9 +3,10 @@
 This project turns the LensTranslate local-test licensing flow into a real HTTPS service with:
 
 - server-side Lingvanex API key (never shipped in the desktop app)
+- verified-email public free trials at `/trial`
 - license activation and short-lived device tokens
 - two-device enforcement by default
-- monthly character quota tracking
+- lifetime trial allowance plus monthly paid quota tracking
 - per-device rate limiting
 - device revoke / revoke-all
 - owner admin panel at `/admin`
@@ -21,11 +22,13 @@ This project turns the LensTranslate local-test licensing flow into a real HTTPS
 
 ## 1. Create the Neon database
 
-Open the Neon SQL editor and run:
+Open the Neon SQL editor and run these files in this exact order:
 
-`sql/001_init.sql`
+1. `sql/001_init.sql`
+2. `sql/20261008_trial_budget_guard.sql`
+3. `sql/20261008_verified_trial_enrollment.sql`
 
-This creates customers, licenses, devices, usage, webhook event, rate-limit and audit tables, plus an atomic device-activation function.
+The second migration adds the seven-day expiry, lifetime trial counter, and monthly shared trial spending pool. The third adds verified-email enrollment and the one-trial-per-device guard. Run all three before deploying this revision.
 
 ## 2. Configure environment variables
 
@@ -42,6 +45,12 @@ Required:
 - `ADMIN_EMAIL`
 - `ADMIN_PASSWORD_HASH`
 - `ADMIN_SESSION_SECRET`
+- `PUBLIC_APP_URL` — production URL of this service, for example `https://lenstranslate.netlify.app`
+- `LENS_FREE_TRIAL_POOL_MONTHLY_CHARACTERS` — set to `4000000` for the agreed ~$20/month free-trial provider cap
+
+Recommended:
+
+- `TRIAL_TOKEN_PEPPER` — a separate random secret for trial-email links. If omitted, the existing `LICENSE_HASH_PEPPER` remains the safe fallback.
 
 Generate a password hash after `npm install`:
 
@@ -105,32 +114,37 @@ Set these variant IDs so the webhook can map purchases to LensTranslate plans:
 - `LEMONSQUEEZY_VARIANT_PRO_ANNUAL`
 - `LEMONSQUEEZY_VARIANT_POWER_ANNUAL`
 
-The current seeded plan quotas mirror the current LensTranslate website:
+The launch offer is:
 
-- Pro: 250,000 source characters/month, 2 devices
-- Power: 1,000,000 source characters/month, 2 devices
-- Annual Pro: 250,000/month, 2 devices
-- Annual Power: 1,000,000/month, 2 devices
-- Trial: 25,000, 1 device
+- **Free Trial:** 10,000 source characters total, valid for 7 days, 1 device, after email verification.
+- **Pro:** 1,000,000 source characters/month, 2 devices, sold at $10/month.
+- **Verified early-access / reviewer / referral:** 30,000 source characters total, valid for 7 days, 1 device. Create this only from the owner admin panel.
 
-## 6. Optional automatic license email
+The 250k Pro variant remains mapped only so existing legacy subscriptions continue working. Do not attach a new public checkout to it.
+
+## 6. Email delivery
 
 Set:
 
 - `RESEND_API_KEY`
 - `LICENSE_FROM_EMAIL`
 
-When a new paid subscription webhook creates a LensTranslate license, the service emails the generated key. If email is not configured or fails, the encrypted key remains recoverable in the owner system and the admin panel can use **Resend key email** later.
+The public free-trial flow requires these two variables so it can verify email ownership:
+
+- `RESEND_API_KEY`
+- `LICENSE_FROM_EMAIL`
+
+The same sender is used to email paid license keys. If paid-license delivery fails, the encrypted key remains recoverable in the owner system and the admin panel can use **Resend key email** later.
 
 ## 7. Admin panel behavior
 
 From `/admin`, you can:
 
 - search customers by email/name/key ending
-- create a manual license
+- create a standard 10k trial or a manually verified 30k trial
 - choose 1 month free, lifetime free, or manually active access
-- change Pro/Power/annual/trial plan
-- override monthly character allowance
+- change Pro/annual/trial plan
+- override paid monthly usage, or choose 10k/30k for a trial
 - override device limit
 - suspend a license
 - add internal notes
@@ -140,7 +154,17 @@ From `/admin`, you can:
 - resend the license key email
 - review recent admin actions
 
-**Lifetime free does not mean unlimited Lingvanex usage.** It means no subscription expiry; the selected plan's monthly character limit still applies unless you set a character override.
+**Lifetime free does not mean unlimited Lingvanex usage.** It means no subscription expiry; the selected paid plan's monthly character limit still applies unless you set a character override. Trial licenses always retain their seven-day expiry.
+
+## Public free-trial flow
+
+1. The visitor opens `/trial` and enters an email address.
+2. The server sends a one-time link that expires after 30 minutes.
+3. After the visitor confirms the link, the server creates a one-device, 10k / seven-day license and shows/sends the key.
+4. The same verified email cannot receive another free trial. A Windows device used by one free trial cannot activate another free-trial key.
+5. The app reserves free usage atomically against both the user's total allowance and the global monthly trial pool. If Lingvanex fails, that reservation is refunded.
+
+The public request API never accepts a 30k value. Give that upgrade only through the owner admin panel after manually verifying an early-access user, reviewer, or referral.
 
 ## 8. Desktop production switch
 
@@ -177,4 +201,4 @@ This matches the current LensTranslate Windows client contract, including bearer
 - Lemon Squeezy webhooks are verified using `X-Signature` HMAC-SHA256 before processing.
 - Webhook bodies are de-duplicated by a deterministic hash.
 - Source/translated text is not stored in Neon.
-- Usage is only added after a successful Lingvanex response.
+- Trial and paid usage are reserved atomically before Lingvanex is called, then fully refunded if Lingvanex fails or returns an incomplete result.

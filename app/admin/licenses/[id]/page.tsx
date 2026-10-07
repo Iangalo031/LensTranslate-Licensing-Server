@@ -30,7 +30,7 @@ export default async function LicenseDetail({ params, searchParams }: { params: 
 
     <div className="grid grid3" style={{marginBottom:16}}>
       <div className="card"><div className="muted small">ACCESS</div><div className="metric" style={{fontSize:22}}>{entitlement.active ? "ACTIVE" : "INACTIVE"}</div><div className="small muted">{entitlement.accessSource} · {entitlement.plan}</div></div>
-      <div className="card"><div className="muted small">MONTHLY USAGE</div><div className="metric" style={{fontSize:22}}>{usage.toLocaleString()} / {entitlement.characterLimit > 0 ? entitlement.characterLimit.toLocaleString() : "∞"}</div></div>
+      <div className="card"><div className="muted small">{license.plan_code === "trial" ? "TRIAL USAGE" : "MONTHLY USAGE"}</div><div className="metric" style={{fontSize:22}}>{usage.toLocaleString()} / {entitlement.characterLimit > 0 ? entitlement.characterLimit.toLocaleString() : "∞"}</div>{license.plan_code === "trial" && <div className="small muted">Ends {license.trial_expires_at ? new Date(license.trial_expires_at).toLocaleString() : "not set"}</div>}</div>
       <div className="card"><div className="muted small">LICENSE KEY</div><div className="metric" style={{fontSize:22}}>•••• {license.license_key_last4}</div><div className="small muted">{license.email}</div></div>
     </div>
 
@@ -39,9 +39,9 @@ export default async function LicenseDetail({ params, searchParams }: { params: 
         <div><div className="kicker">Subscription</div><h2 className="sectionTitle" style={{marginTop:5}}>Plan & access controls</h2></div>
         <form method="post" action={`/api/admin/licenses/${id}/update`} className="stack">
           <div className="formgrid">
-            <div><label>Plan</label><select name="planCode" defaultValue={license.plan_code}><option value="pro_monthly">Pro · 250k/mo</option><option value="power_monthly">Power · 1M/mo</option><option value="pro_annual">Annual Pro · 250k/mo</option><option value="power_annual">Annual Power · 1M/mo</option><option value="trial">Trial · 25k</option></select></div>
+            <div><label>Plan</label><select name="planCode" defaultValue={license.plan_code}><option value="pro_monthly">Legacy Pro · 250k/mo</option><option value="power_monthly">Pro · 1M/mo</option><option value="pro_annual">Legacy Annual Pro · 250k/mo</option><option value="power_annual">Pro Annual · 1M/mo</option><option value="trial">Free Trial · 10k / 7 days</option></select></div>
             <div><label>Billing status</label><input className="input" value={license.billing_status} readOnly/></div>
-            <div><label>Monthly character override</label><input className="input" name="characterLimitOverride" type="number" min="0" defaultValue={license.character_limit_override ?? ""} placeholder={`${defaults.characterLimit.toLocaleString()} (plan default)`}/></div>
+            <div><label>{license.plan_code === "trial" ? "Trial character allowance" : "Monthly character override"}</label><input className="input" name="characterLimitOverride" type="number" min="0" defaultValue={license.character_limit_override ?? ""} placeholder={`${defaults.characterLimit.toLocaleString()} (plan default)`}/>{license.plan_code === "trial" && <div className="small muted" style={{marginTop:5}}>Only 10,000 standard or 30,000 verified is accepted.</div>}</div>
             <div><label>Device limit override</label><input className="input" name="deviceLimitOverride" type="number" min="1" max="20" defaultValue={license.device_limit_override ?? ""} placeholder={`${defaults.deviceLimit} (plan default)`}/></div>
           </div>
           <div><label>Internal notes</label><textarea name="notes" rows={4} defaultValue={(license as unknown as {internal_notes?: string}).internal_notes ?? ""} placeholder="Private notes, e.g. sister lifetime account"/></div>
